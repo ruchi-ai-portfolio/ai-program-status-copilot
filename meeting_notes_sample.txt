@@ -1,0 +1,9 @@
+Program status meeting notes
+
+- Risk: data migration validation is behind schedule and may slip the pilot date.
+- Blocker: security approval is waiting on vendor documentation.
+- Dependency: procurement approval is needed before the analytics license can be activated.
+- Action: Maya to confirm executive dashboard metric definitions by Friday.
+- Action: Ravi to escalate missing API credentials with the vendor account team.
+- Concern: pilot training content may not be ready for regional launch teams.
+- Decision needed: sponsor should confirm whether the pilot scope can exclude low-priority reports.

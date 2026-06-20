@@ -1,0 +1,8 @@
+Issue Key,Summary,Status,Priority,Assignee,Due Date
+AI-101,Vendor data feed is blocked by missing API credentials,Blocked,High,Ravi Patel,2026-07-01
+AI-102,Finalize executive dashboard metrics,In Progress,High,Maya Chen,2026-07-03
+AI-103,Complete UAT for finance workflow,In Progress,Medium,Jordan Lee,2026-07-10
+AI-104,Security review for model access controls,On Hold,Critical,Sam Rivera,2026-07-05
+AI-105,Update training materials for pilot users,To Do,Low,,2026-07-12
+AI-106,Resolve dependency on procurement approval,Blocked,Medium,Taylor Brooks,2026-07-02
+AI-107,Publish weekly sponsor status pack,Done,Medium,Amara Singh,2026-06-28
