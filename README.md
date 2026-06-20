@@ -32,22 +32,45 @@ summaries, risks, decisions, and next actions.
 - `jira_sample.csv`: Sample Jira export for testing the app.
 - `meeting_notes_sample.txt`: Sample meeting notes for testing the app.
 
-## Version 1
+## Version 2
 
 The user uploads:
 
 - A Jira CSV export.
 - A meeting notes `.txt` file.
 
-The app generates:
+The app uses the OpenAI API to generate:
 
 - Executive summary.
 - Top 5 risks.
 - Top blockers.
 - Recommended next actions.
 
-Version 1 uses deterministic keyword and status heuristics. A future version can
-replace or enhance this logic with an LLM-backed workflow.
+## Configuration
+
+Set an OpenAI API key before launching the app.
+
+Environment variable:
+
+```bash
+export OPENAI_API_KEY="sk-your-api-key"
+```
+
+Or Streamlit secrets:
+
+```bash
+mkdir -p .streamlit
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml
+```
+
+Then edit `.streamlit/secrets.toml` with your real API key. Do not commit real
+keys.
+
+Optional model override:
+
+```bash
+export OPENAI_MODEL="gpt-4o-mini"
+```
 
 ## Run Locally
 
@@ -64,6 +87,5 @@ pytest
 
 ## Current Status
 
-This is the initial scaffold. The AI summarization logic is represented by
-deterministic Version 1 logic so the app can run while the AI workflow is being
-designed.
+This is the initial working AI-powered version. The OpenAI call uses structured
+JSON output so Streamlit can render each report section consistently.

@@ -1,40 +1,66 @@
-"""Program status analysis for Jira exports and meeting notes.
-
-Version 1 uses deterministic heuristics so the app can produce useful output
-without requiring an AI provider or API key. This module is the right place to
-add LLM prompt orchestration later.
-"""
+"""AI-powered program status analysis for Jira exports and meeting notes."""
 
 from __future__ import annotations
 
 import csv
 import io
-from collections import Counter
+import json
 from dataclasses import dataclass
+from typing import Any
+
+from openai import OpenAI
+
+from src.config import DEFAULT_OPENAI_MODEL, get_openai_api_key
 
 
-RISK_WORDS = (
-    "risk",
-    "delay",
-    "delayed",
-    "blocked",
-    "blocker",
-    "dependency",
-    "issue",
-    "concern",
-    "escalate",
-    "slip",
-)
-BLOCKER_WORDS = ("blocker", "blocked", "waiting", "dependency", "approval", "escalation")
-ACTION_WORDS = ("action", "next step", "follow up", "owner", "by ", "due")
-HIGH_PRIORITIES = {"highest", "high", "critical", "p0", "p1"}
-BLOCKED_STATUSES = {"blocked", "impediment", "on hold"}
-DONE_STATUSES = {"done", "closed", "resolved", "complete", "completed"}
+REPORT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "executive_summary": {
+            "type": "string",
+            "description": "A concise executive-ready status summary.",
+        },
+        "top_risks": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 5,
+            "description": "The top five risks, ranked by impact and urgency.",
+        },
+        "top_blockers": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 5,
+            "description": "Current blockers or impediments preventing progress.",
+        },
+        "recommended_next_actions": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 5,
+            "description": "Specific recommended next actions with owners when known.",
+        },
+    },
+    "required": [
+        "executive_summary",
+        "top_risks",
+        "top_blockers",
+        "recommended_next_actions",
+    ],
+}
+
+
+SYSTEM_PROMPT = """You are an AI program status copilot for senior program leaders.
+Analyze Jira tickets and meeting notes. Produce concise, evidence-based status
+output suitable for an executive audience. Do not invent owners, dates, or facts.
+When evidence is weak, say what needs confirmation."""
 
 
 @dataclass(frozen=True)
 class JiraIssue:
-    """Normalized Jira issue fields used by the V1 analyzer."""
+    """Normalized Jira issue fields sent to the OpenAI analysis prompt."""
 
     key: str
     summary: str
@@ -52,6 +78,14 @@ class ProgramStatusReport:
     top_risks: list[str]
     top_blockers: list[str]
     recommended_next_actions: list[str]
+
+
+class OpenAIConfigurationError(RuntimeError):
+    """Raised when OpenAI configuration is missing or invalid."""
+
+
+class OpenAIAnalysisError(RuntimeError):
+    """Raised when the OpenAI analysis response cannot be used."""
 
 
 def parse_jira_csv(csv_text: str) -> list[JiraIssue]:
@@ -78,103 +112,120 @@ def parse_jira_csv(csv_text: str) -> list[JiraIssue]:
     return issues
 
 
-def generate_status_report(jira_csv_text: str, meeting_notes_text: str) -> ProgramStatusReport:
-    """Generate a V1 program status report from Jira CSV and meeting notes."""
-    issues = parse_jira_csv(jira_csv_text)
-    note_lines = _meaningful_lines(meeting_notes_text)
+def generate_status_report(
+    jira_csv_text: str,
+    meeting_notes_text: str,
+    *,
+    api_key: str | None = None,
+    model: str = DEFAULT_OPENAI_MODEL,
+    client: Any | None = None,
+) -> ProgramStatusReport:
+    """Generate an AI-powered program status report from Jira CSV and notes."""
+    openai_client = client or _build_openai_client(api_key)
+    prompt = _build_analysis_prompt(parse_jira_csv(jira_csv_text), meeting_notes_text)
 
-    executive_summary = _build_executive_summary(issues, note_lines)
-    top_risks = _top_risks(issues, note_lines)
-    top_blockers = _top_blockers(issues, note_lines)
-    recommended_next_actions = _recommended_actions(issues, note_lines)
+    try:
+        response = openai_client.responses.create(
+            model=model,
+            input=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            text={
+                "format": {
+                    "type": "json_schema",
+                    "name": "program_status_report",
+                    "strict": True,
+                    "schema": REPORT_SCHEMA,
+                }
+            },
+        )
+    except Exception as exc:
+        raise OpenAIAnalysisError(f"OpenAI analysis failed: {exc}") from exc
 
-    return ProgramStatusReport(
-        executive_summary=executive_summary,
-        top_risks=_fallback(top_risks, "No major risks detected in the uploaded inputs."),
-        top_blockers=_fallback(top_blockers, "No blockers detected in the uploaded inputs."),
-        recommended_next_actions=_fallback(
-            recommended_next_actions,
-            "Review the uploaded inputs with program leads and confirm the next reporting cadence.",
-        ),
-    )
+    return _parse_report_response(response)
 
 
-def _build_executive_summary(issues: list[JiraIssue], note_lines: list[str]) -> str:
-    """Create a concise status narrative from issue counts and note signals."""
-    if not issues and not note_lines:
-        return "Upload a Jira CSV and meeting notes file to generate a program status report."
+def _build_openai_client(api_key: str | None = None) -> OpenAI:
+    resolved_api_key = (api_key or get_openai_api_key()).strip()
+    if not resolved_api_key:
+        raise OpenAIConfigurationError(
+            "Set OPENAI_API_KEY or add it to Streamlit secrets before generating a report."
+        )
 
-    status_counts = Counter(issue.status or "Unknown" for issue in issues)
-    blocked_count = sum(1 for issue in issues if _is_blocked_issue(issue))
-    high_priority_count = sum(1 for issue in issues if _is_high_priority(issue))
-    total_issues = len(issues)
-    open_issues = sum(1 for issue in issues if issue.status.lower() not in DONE_STATUSES)
+    return OpenAI(api_key=resolved_api_key)
 
-    status_snapshot = ", ".join(
-        f"{status}: {count}" for status, count in status_counts.most_common(4)
-    )
-    if not status_snapshot:
-        status_snapshot = "no Jira status data provided"
 
-    note_signal_count = len(_lines_matching(note_lines, RISK_WORDS))
+def _build_analysis_prompt(issues: list[JiraIssue], meeting_notes_text: str) -> str:
+    issue_lines = "\n".join(_format_issue_for_prompt(issue) for issue in issues)
+    if not issue_lines:
+        issue_lines = "No Jira issues were provided."
 
+    notes = meeting_notes_text.strip() or "No meeting notes were provided."
+
+    return f"""Analyze the following program inputs.
+
+Required output:
+- Summarize the Jira tickets and meeting notes.
+- Extract the top risks.
+- Identify the top blockers.
+- Generate an executive summary.
+- Recommend specific next actions.
+
+Jira tickets:
+{issue_lines}
+
+Meeting notes:
+{notes}
+"""
+
+
+def _parse_report_response(response: Any) -> ProgramStatusReport:
+    raw_text = getattr(response, "output_text", "")
+    if not raw_text:
+        raw_text = _extract_output_text(response)
+
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise OpenAIAnalysisError("OpenAI returned a response that was not valid JSON.") from exc
+
+    try:
+        return ProgramStatusReport(
+            executive_summary=str(payload["executive_summary"]).strip(),
+            top_risks=_clean_items(payload["top_risks"])[:5],
+            top_blockers=_clean_items(payload["top_blockers"])[:5],
+            recommended_next_actions=_clean_items(payload["recommended_next_actions"])[:5],
+        )
+    except (KeyError, TypeError) as exc:
+        raise OpenAIAnalysisError("OpenAI returned an incomplete program status report.") from exc
+
+
+def _extract_output_text(response: Any) -> str:
+    """Read text from SDK response shapes that do not expose output_text."""
+    chunks: list[str] = []
+    for output in getattr(response, "output", []) or []:
+        for content in getattr(output, "content", []) or []:
+            text = getattr(content, "text", "")
+            if text:
+                chunks.append(text)
+    return "".join(chunks)
+
+
+def _clean_items(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise TypeError("Expected a list of report items.")
+
+    items = [str(item).strip() for item in value if str(item).strip()]
+    return items or ["No items identified."]
+
+
+def _format_issue_for_prompt(issue: JiraIssue) -> str:
     return (
-        f"Program status is based on {total_issues} Jira issues and {len(note_lines)} meeting note lines. "
-        f"There are {open_issues} open issues, including {blocked_count} blocked items and "
-        f"{high_priority_count} high-priority items. Jira status mix: {status_snapshot}. "
-        f"Meeting notes contain {note_signal_count} risk or dependency signals that should be reviewed."
+        f"- {issue.key or 'Unkeyed issue'} | {issue.summary or 'No summary'} | "
+        f"Status: {issue.status or 'Unknown'} | Priority: {issue.priority or 'Unknown'} | "
+        f"Assignee: {issue.assignee or 'Unassigned'} | Due: {issue.due_date or 'No due date'}"
     )
-
-
-def _top_risks(issues: list[JiraIssue], note_lines: list[str]) -> list[str]:
-    """Rank the most important risks from Jira and notes."""
-    risks: list[str] = []
-
-    for issue in issues:
-        if _is_blocked_issue(issue) or _is_high_priority(issue):
-            risks.append(_format_issue(issue, "Risk"))
-
-    for line in _lines_matching(note_lines, RISK_WORDS):
-        risks.append(f"Meeting note risk: {line}")
-
-    return _dedupe(risks)[:5]
-
-
-def _top_blockers(issues: list[JiraIssue], note_lines: list[str]) -> list[str]:
-    """Extract blocker-oriented items from Jira statuses and meeting notes."""
-    blockers: list[str] = []
-
-    for issue in issues:
-        if _is_blocked_issue(issue):
-            blockers.append(_format_issue(issue, "Blocker"))
-
-    for line in _lines_matching(note_lines, BLOCKER_WORDS):
-        blockers.append(f"Meeting note blocker: {line}")
-
-    return _dedupe(blockers)[:5]
-
-
-def _recommended_actions(issues: list[JiraIssue], note_lines: list[str]) -> list[str]:
-    """Generate practical next actions tied to the detected signals."""
-    actions: list[str] = []
-    blocked_issues = [issue for issue in issues if _is_blocked_issue(issue)]
-    high_priority_issues = [issue for issue in issues if _is_high_priority(issue)]
-    unassigned_issues = [issue for issue in issues if issue.summary and not issue.assignee]
-
-    if blocked_issues:
-        actions.append("Assign owners and escalation dates for each blocked Jira issue.")
-    if high_priority_issues:
-        actions.append("Review high-priority Jira items with the program sponsor this week.")
-    if unassigned_issues:
-        actions.append("Confirm owners for Jira issues that do not have an assignee.")
-
-    for line in _lines_matching(note_lines, ACTION_WORDS):
-        actions.append(f"Follow up from meeting notes: {line}")
-
-    if note_lines and not actions:
-        actions.append("Convert meeting note decisions into tracked Jira actions with owners and dates.")
-
-    return _dedupe(actions)[:5]
 
 
 def _normalize_header(header: str) -> str:
@@ -187,45 +238,3 @@ def _first_value(row: dict[str, str], *keys: str) -> str:
         if value:
             return value
     return ""
-
-
-def _meaningful_lines(text: str) -> list[str]:
-    return [line.strip("-* \t") for line in text.splitlines() if line.strip("-* \t")]
-
-
-def _lines_matching(lines: list[str], keywords: tuple[str, ...]) -> list[str]:
-    return [line for line in lines if any(keyword in line.lower() for keyword in keywords)]
-
-
-def _is_high_priority(issue: JiraIssue) -> bool:
-    return issue.priority.lower() in HIGH_PRIORITIES
-
-
-def _is_blocked_issue(issue: JiraIssue) -> bool:
-    status = issue.status.lower()
-    summary = issue.summary.lower()
-    return status in BLOCKED_STATUSES or any(keyword in summary for keyword in BLOCKER_WORDS)
-
-
-def _format_issue(issue: JiraIssue, label: str) -> str:
-    key = issue.key or "Unkeyed issue"
-    summary = issue.summary or "No summary provided"
-    status = issue.status or "Unknown status"
-    priority = issue.priority or "No priority"
-    assignee = issue.assignee or "Unassigned"
-    due_date = f", due {issue.due_date}" if issue.due_date else ""
-    return f"{label}: {key} - {summary} ({status}, {priority}, {assignee}{due_date})"
-
-
-def _dedupe(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for item in items:
-        if item not in seen:
-            deduped.append(item)
-            seen.add(item)
-    return deduped
-
-
-def _fallback(items: list[str], message: str) -> list[str]:
-    return items if items else [message]
